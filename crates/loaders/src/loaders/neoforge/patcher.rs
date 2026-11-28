@@ -3,6 +3,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use zip::ZipArchive;
+use futures::{stream, StreamExt, TryStreamExt};
 
 use lighty_core::download::download_file_untracked;
 use lighty_core::mkdir;
@@ -85,6 +86,26 @@ impl ProcessorContext {
         }
     }
 
+    /// Résout les ressources déclarées dans les données brutes de l'installer.
+    /// Les variables intégrées sont déjà des chemins locaux : un chemin Unix
+    /// commençant par `/` ne doit jamais être recherché dans le JAR de l'installer.
+    async fn prepare_installer_resources(&mut self, metadata: &NeoForgeMetaData) -> Result<()> {
+        for (key, entry) in &metadata.data {
+            if matches!(
+                key.as_str(),
+                "ROOT" | "LIBRARY_DIR" | "MINECRAFT_VERSION" | "SIDE" | "INSTALLER" | "MINECRAFT_JAR"
+            ) {
+                continue;
+            }
+            if let Some(internal_path) = entry.client.strip_prefix('/') {
+                let internal_path = self.substitute_variables(internal_path);
+                let extracted = extract_and_resolve(self, &internal_path).await?;
+                self.data.insert(key.clone(), extracted);
+            }
+        }
+        Ok(())
+    }
+
     /// Substitue uniquement les variables {VAR} sans résoudre les coordonnées Maven
     pub fn substitute_variables(&self, input: &str) -> String {
         let mut result = input.to_string();
@@ -97,7 +118,7 @@ impl ProcessorContext {
 
     /// Substitue les patterns dans une chaîne de caractères
     ///
-    /// Gère les variables {VAR}, les coordonnées Maven [group:artifact:version:classifier@extension] et les chemins d'installer /path
+    /// Gère les variables {VAR} et les coordonnées Maven [group:artifact:version:classifier@extension].
     pub fn substitute(&self, input: &str) -> Result<String> {
         let result = self.substitute_variables(input);
 
@@ -107,16 +128,11 @@ impl ProcessorContext {
             return self.resolve_maven_path(maven_coords);
         }
 
-        // Gérer les chemins d'installer /path
-        if result.starts_with('/') {
-            return Ok(result);
-        }
-
         Ok(result)
     }
 
     /// Résout les coordonnées Maven en un chemin de fichier
-    /// 
+    ///
     /// Supporte les formats :
     /// - group:artifact:version
     /// - group:artifact:version:classifier
@@ -257,19 +273,10 @@ pub async fn download_install_profile_libraries<V: VersionInfo>(
     );
 
     // Télécharger toutes les bibliothèques en parallèle avec une limite de concurrence
-    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(10));
-    let mut handles = Vec::new();
-
-    for (url, path, expected_sha1) in download_tasks {
-        let permit = semaphore.clone().acquire_owned().await.map_err(|e| {
-            QueryError::Conversion {
-                message: format!("Failed to acquire semaphore: {}", e),
-            }
-        })?;
-
-        let handle = tokio::spawn(async move {
-            let _permit = permit; // Will be dropped when task completes
-
+    // Garder les futures dans le lancement : leur abandon interrompt aussi les
+    // écritures en cours, sans tâches détachées pouvant concurrencer une relance.
+    stream::iter(download_tasks)
+        .map(|(url, path, expected_sha1)| async move {
             // Créer le répertoire parent si nécessaire
             if let Some(parent) = path.parent() {
                 mkdir!(parent);
@@ -295,17 +302,10 @@ pub async fn download_install_profile_libraries<V: VersionInfo>(
                     message: format!("Failed to verify SHA1: {}", e),
                 }),
             }
-        });
-
-        handles.push(handle);
-    }
-
-    // Attendre que tous les téléchargements soient terminés
-    for handle in handles {
-        handle.await.map_err(|e| QueryError::Conversion {
-            message: format!("Download task failed: {}", e),
-        })??;
-    }
+        })
+        .buffer_unordered(10)
+        .try_collect::<Vec<()>>()
+        .await?;
 
     lighty_core::trace_info!(
         loader = "neoforge",
@@ -322,7 +322,8 @@ pub async fn run_processors<V: VersionInfo>(
     installer_path: PathBuf,
     java_path: PathBuf,
 ) -> Result<()> {
-    let context = ProcessorContext::new(version, installer_path, java_path, metadata);
+    let mut context = ProcessorContext::new(version, installer_path, java_path, metadata);
+    context.prepare_installer_resources(metadata).await?;
 
     lighty_core::trace_info!(loader = "neoforge", "Starting processor execution");
 
@@ -375,6 +376,32 @@ pub async fn run_processors<V: VersionInfo>(
     Ok(())
 }
 
+/// Les chemins obtenus par substitution sont déjà locaux, quelle que soit la plateforme.
+async fn resolve_processor_argument(context: &ProcessorContext, arg: &str) -> Result<String> {
+    let substituted = context.substitute_variables(arg);
+    if substituted.starts_with('[') && substituted.ends_with(']') {
+        let maven_coords = &substituted[1..substituted.len() - 1];
+        let resolved_path = context.resolve_maven_path(maven_coords)?;
+        let path = PathBuf::from(&resolved_path);
+        if !path.exists() {
+            // Certains arguments sont des sorties créées par un processor ultérieur.
+            if download_processor_jar(context, maven_coords).await.is_err() {
+                if let Some(parent) = path.parent() {
+                    mkdir!(parent);
+                }
+                lighty_core::trace_debug!(
+                    loader = "neoforge",
+                    artifact = %maven_coords,
+                    "Artifact not available on Maven, assuming processor output"
+                );
+            }
+        }
+        Ok(resolved_path)
+    } else {
+        Ok(substituted)
+    }
+}
+
 /// Exécute un processor individuel
 async fn execute_processor(context: &ProcessorContext, processor: &Processor) -> Result<()> {
     // 0. Vérifier les outputs pour voir si on peut sauter ce processor
@@ -395,42 +422,10 @@ async fn execute_processor(context: &ProcessorContext, processor: &Processor) ->
         classpath_paths.push(cp_path);
     }
 
-    // 2. Substituer les arguments du processor
+    // 2. Résoudre les arguments après extraction des seules ressources de l'installer.
     let mut processed_args = Vec::new();
     for arg in &processor.args {
-        // D'abord substituer uniquement les variables {VAR}
-        let substituted = context.substitute_variables(arg);
-
-        if substituted.starts_with('[') && substituted.ends_with(']') {
-            // Coordonnée Maven : résoudre le chemin et télécharger si le fichier n'existe pas
-            let maven_coords = &substituted[1..substituted.len() - 1];
-            let resolved_path = context.resolve_maven_path(maven_coords)?;
-            let path = PathBuf::from(&resolved_path);
-            if !path.exists() {
-                // Tenter le téléchargement — si 404, c'est un output de processeur qui sera généré
-                match download_processor_jar(context, maven_coords).await {
-                    Ok(_) => {}
-                    Err(_) => {
-                        if let Some(parent) = path.parent() {
-                            mkdir!(parent);
-                        }
-                        lighty_core::trace_debug!(
-                            loader = "neoforge",
-                            artifact = %maven_coords,
-                            "Artifact not available on Maven, assuming processor output"
-                        );
-                    }
-                }
-            }
-            processed_args.push(resolved_path);
-        } else if substituted.starts_with('/') {
-            // Chemin d'installer : extraire depuis le JAR
-            let internal_path = &substituted[1..];
-            let target_path = extract_and_resolve(context, internal_path).await?;
-            processed_args.push(target_path);
-        } else {
-            processed_args.push(substituted);
-        }
+        processed_args.push(resolve_processor_argument(context, arg).await?);
     }
 
     // 3. Extraire la Main-Class du JAR du processor
@@ -454,6 +449,7 @@ async fn execute_processor(context: &ProcessorContext, processor: &Processor) ->
     // 5. Exécuter le processor avec Java
     // TODO: Intégrer avec le système Java de lighty_launcher
     let output = tokio::process::Command::new(&context.java_path)
+        .kill_on_drop(true)
         .arg("-cp")
         .arg(&classpath)
         .arg(&main_class)
@@ -652,3 +648,7 @@ fn extract_main_class(jar_path: &Path) -> Result<String> {
     })
 }
 
+
+#[cfg(test)]
+#[path = "patcher_tests.rs"]
+mod tests;

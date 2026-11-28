@@ -56,3 +56,6 @@ forge_legacy = ["forge"]
 lighty_updater = ["vanilla", "fabric", "quilt", "neoforge", "forge"]
 all-loaders = ["vanilla", "fabric", "quilt", "neoforge", "forge", "lighty_updater"]
 default = []
+
+[dev-dependencies]
+tempfile.workspace = true
